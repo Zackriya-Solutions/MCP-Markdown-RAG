@@ -1,0 +1,4 @@
+{
+  "MILVUS_DB_PATH": "/home/aleksa/projects/ai-terminal-setup/.db",
+  "BM25_INDEX_DIR": ""
+}

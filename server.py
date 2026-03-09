@@ -4,6 +4,7 @@ import os
 import json
 import fcntl
 import threading
+import time
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -270,15 +271,21 @@ async def _search_project_with_timeout(
         loop = asyncio.get_running_loop()
 
         def _load_and_search():
+            t0 = time.perf_counter()
             if not load_bm25_for_project(project_name, bm25_dir):
                 return []
-            return _search_single_bm25(
+            results = _search_single_bm25(
                 _bm25_indexes.get(project_name),
                 _bm25_chunks_map.get(project_name, []),
                 query,
                 k,
                 project_name=project_name,
             )
+            elapsed = time.perf_counter() - t0
+            logger.debug(
+                f"[BM25] project '{project_name}' search: {elapsed:.3f}s, {len(results)} results"
+            )
+            return results
 
         result = await asyncio.wait_for(
             loop.run_in_executor(None, _load_and_search),
@@ -329,16 +336,26 @@ async def search_bm25(query: str, k: int, project: str = "") -> list[dict]:
         }
 
         task_items = list(tasks.items())
+        _t0_gather = time.perf_counter()
         gathered = await asyncio.gather(*[coro for _, coro in task_items], return_exceptions=True)
+        _gather_elapsed = time.perf_counter() - _t0_gather
 
         # Collect successful results
         per_project_results: dict = {}
+        projects_searched = []
         for proj_name, result in zip([name for name, _ in task_items], gathered):
             if isinstance(result, Exception):
                 logger.warning(f"BM25 search raised for project {proj_name}: {result}")
                 continue
+            projects_searched.append(proj_name)
             if result:
                 per_project_results[proj_name] = [(r, r["score"]) for r in result]
+
+        all_results_count = sum(len(v) for v in per_project_results.values())
+        logger.debug(
+            f"[BM25] cross-project search: {_gather_elapsed:.3f}s total, "
+            f"{all_results_count} results from {len(projects_searched)} projects"
+        )
 
         if not per_project_results:
             return []
