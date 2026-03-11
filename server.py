@@ -51,6 +51,82 @@ embedding_fn = model.dense.SentenceTransformerEmbeddingFunction(
     device='cpu'
 )
 
+# ============================================
+# LanceDB setup — singleton connection (memory leak mitigation)
+# ============================================
+_lancedb_db = None
+_lancedb_tables = {}  # project_slug -> table
+LANCEDB_ENABLED = os.getenv("LANCEDB_ENABLED", "true").lower() == "true"
+LANCEDB_FALLBACK_THRESHOLD = int(os.getenv("LANCEDB_FALLBACK_THRESHOLD", "3"))
+
+def _lancedb_project_slug(project_root: str) -> str:
+    """Convert project root path to table name suffix.
+    Must match LanceDBBackend._project_slug in incremental_indexer.py."""
+    last_component = Path(project_root).name
+    return last_component.replace('-', '_').replace(' ', '_')
+
+def _init_lancedb():
+    """Initialize module-level LanceDB singleton."""
+    global _lancedb_db
+    if not LANCEDB_ENABLED:
+        return False
+    try:
+        import lancedb as _lance
+        # AVX2 check
+        try:
+            import cpuinfo
+            info = cpuinfo.get_cpu_info()
+            if 'avx2' not in info.get('flags', []):
+                logger.warning("LanceDB disabled: AVX2 not available")
+                return False
+        except ImportError:
+            logger.warning("py-cpuinfo not installed, skipping AVX2 check")
+
+        # Use a central LanceDB directory
+        # Check registry for known project LanceDB dirs, or use a default
+        lancedb_dir = os.getenv("LANCEDB_DIR", "")
+        if not lancedb_dir:
+            # Try to find from registry — registry not loaded yet, read directly
+            registry_path = os.environ.get(
+                "RAG_REGISTRY_PATH",
+                os.path.expanduser("~/.claude/rag-projects.json"),
+            )
+            if os.path.exists(registry_path):
+                try:
+                    with open(registry_path) as f:
+                        reg_data = json.load(f)
+                    for proj_data in reg_data.get("projects", {}).values():
+                        proj_root = proj_data.get("root", "")
+                        if proj_root:
+                            candidate = Path(proj_root) / ".lancedb"
+                            if candidate.exists():
+                                lancedb_dir = str(candidate)
+                                break
+                except (json.JSONDecodeError, OSError):
+                    pass
+        if not lancedb_dir:
+            logger.info("No LanceDB directory found, LanceDB disabled")
+            return False
+
+        _lancedb_db = _lance.connect(lancedb_dir)
+        logger.info(f"LanceDB connected: {lancedb_dir}")
+
+        # Load existing tables
+        for tbl_name in _lancedb_db.table_names():
+            if tbl_name.startswith("chunks_"):
+                _lancedb_tables[tbl_name] = _lancedb_db.open_table(tbl_name)
+                logger.info(f"  LanceDB table: {tbl_name}")
+
+        return True
+    except ImportError:
+        logger.info("lancedb not installed, LanceDB disabled")
+        return False
+    except Exception as e:
+        logger.warning(f"LanceDB init failed: {e}")
+        return False
+
+_lancedb_available = _init_lancedb()
+
 # BM25 hybrid search configuration (config.json > env var > default)
 def _cfg(key, default=""):
     cfg = os.path.join(os.path.dirname(__file__), "config.json")
@@ -488,6 +564,59 @@ def reciprocal_rank_fusion(
     return fused
 
 
+def search_lancedb(query: str, k: int, project: str = "") -> list[dict]:
+    """Perform LanceDB hybrid search with per-project table isolation."""
+    if not _lancedb_available or not _lancedb_db:
+        return []
+
+    try:
+        # Determine which tables to search
+        if project:
+            slug = _lancedb_project_slug(project)
+            table_name = f"chunks_{slug}"
+            tables_to_search = {table_name: _lancedb_tables.get(table_name)}
+            tables_to_search = {tn: v for tn, v in tables_to_search.items() if v is not None}
+        else:
+            # Search all project tables
+            tables_to_search = dict(_lancedb_tables)
+
+        if not tables_to_search:
+            return []
+
+        # Generate query vector
+        query_vector = embedding_fn.encode_queries([query])[0]
+
+        all_results = []
+        for tbl_name, table in tables_to_search.items():
+            try:
+                results = table.search(query_vector, query_type="hybrid") \
+                    .text(query) \
+                    .limit(k) \
+                    .to_list()
+                for i, r in enumerate(results):
+                    all_results.append({
+                        'text': r.get('text', ''),
+                        'filename': r.get('filename', ''),
+                        'path': r.get('filepath', ''),
+                        'score': float(r.get('_relevance_score', r.get('_distance', 0))),
+                        'rank': i + 1,
+                        'source': 'lancedb',
+                        'project': tbl_name.replace('chunks_', '', 1),
+                    })
+            except Exception as e:
+                logger.warning(f"LanceDB search failed on {tbl_name}: {e}")
+
+        # Sort by score descending and re-rank
+        all_results.sort(key=lambda x: x['score'], reverse=True)
+        for i, r in enumerate(all_results):
+            r['rank'] = i + 1
+
+        return all_results[:k]
+    except Exception as e:
+        logger.warning(f"LanceDB search failed: {e}")
+        return []
+
+
 # === BM25 Index Building ===
 
 def _resolve_bm25_dir() -> str:
@@ -698,9 +827,52 @@ async def index_documents(
         except Exception as e:
             bm25_result = {"bm25_updated": False, "bm25_error": str(e)}
 
+    # LanceDB index update
+    resolved_path = Path(target_path)
+    lancedb_result = {"lancedb_updated": False}
+    if _lancedb_available:
+        try:
+            import pyarrow as pa
+            slug = _lancedb_project_slug(str(resolved_path))
+            table_name = f"chunks_{slug}"
+
+            lancedb_data = []
+            for i, (vector, node) in enumerate(zip(vectors, chunked_nodes)):
+                lancedb_data.append({
+                    "chunk_id": i,
+                    "text": node.text,
+                    "filename": node.metadata.get("file_name", ""),
+                    "filepath": node.metadata.get("file_path", str(resolved_path)),
+                    "file_hash": "",
+                    "session_id": "",
+                    "project": str(resolved_path),
+                    "version": "final",
+                    "indexed_at": "",
+                    "is_compacted": False,
+                    "source_checkpoint": "",
+                    "vector": vector,
+                })
+
+            if force_reindex and table_name in _lancedb_tables:
+                _lancedb_db.drop_table(table_name)
+                del _lancedb_tables[table_name]
+
+            if table_name in _lancedb_tables:
+                _lancedb_tables[table_name].add(lancedb_data)
+            else:
+                table = _lancedb_db.create_table(table_name, lancedb_data)
+                _lancedb_tables[table_name] = table
+
+            # Rebuild FTS
+            _lancedb_tables[table_name].create_fts_index("text", replace=True)
+            lancedb_result = {"lancedb_updated": True, "lancedb_chunks": len(lancedb_data)}
+        except Exception as e:
+            lancedb_result = {"lancedb_updated": False, "lancedb_error": str(e)}
+
     return {
         **res,
         **bm25_result,
+        **lancedb_result,
         "message": "Full reindex" if force_reindex else "Incremental update",
         "processed_files": len(processed_files),
         "total_chunks": len(chunked_nodes),
@@ -728,34 +900,47 @@ async def search_documents(
     # Retrieve more candidates for fusion
     k_retrieval = max(k * 3, 25)
 
-    # NOTE: vector search is not yet project-scoped (searches all projects in Milvus).
-    # BM25 results ARE scoped by the project parameter. After RRF fusion,
-    # results from other projects may appear via the vector path.
-    # Full vector scoping will require per-project Milvus collections or metadata filtering.
-    vector_results = search_vector(query, k=k_retrieval)
+    # Try LanceDB first (if available)
+    lancedb_results = []
+    if _lancedb_available:
+        lancedb_results = search_lancedb(query, k=k, project=project)
 
-    # BM25 search (if available) — pass project filter
-    bm25_results = await search_bm25(query, k=k_retrieval, project=project)
-
-    if bm25_results:
-        fused = reciprocal_rank_fusion(bm25_results, vector_results, k_rrf=RRF_K, k_final=k)
-        mode_label = "hybrid (BM25+vector)"
+    if len(lancedb_results) >= LANCEDB_FALLBACK_THRESHOLD:
+        # LanceDB primary path
+        fused = lancedb_results[:k]
+        mode_label = f"lancedb-hybrid | Results: {len(fused)}"
     else:
-        fused = [
-            {
-                'text': r['text'],
-                'filename': r['filename'],
-                'path': r.get('path', ''),
-                'score': r['score'],
-                'source': 'vector',
-                'rank': i + 1,
-                'bm25_rank': None,
-                'vector_rank': i + 1,
-                'project': project,
-            }
-            for i, r in enumerate(vector_results[:k])
-        ]
-        mode_label = "vector-only (BM25 not available)"
+        # NOTE: vector search is not yet project-scoped (searches all projects in Milvus).
+        # BM25 results ARE scoped by the project parameter. After RRF fusion,
+        # results from other projects may appear via the vector path.
+        # Full vector scoping will require per-project Milvus collections or metadata filtering.
+        vector_results = search_vector(query, k=k_retrieval)
+
+        # BM25 search (if available) — pass project filter
+        bm25_results = await search_bm25(query, k=k_retrieval, project=project)
+
+        if bm25_results:
+            fused = reciprocal_rank_fusion(bm25_results, vector_results, k_rrf=RRF_K, k_final=k)
+            mode_label = "hybrid (BM25+vector)"
+        else:
+            fused = [
+                {
+                    'text': r['text'],
+                    'filename': r['filename'],
+                    'path': r.get('path', ''),
+                    'score': r['score'],
+                    'source': 'vector',
+                    'rank': i + 1,
+                    'bm25_rank': None,
+                    'vector_rank': i + 1,
+                    'project': project,
+                }
+                for i, r in enumerate(vector_results[:k])
+            ]
+            mode_label = "vector-only (BM25 not available)"
+
+        if lancedb_results:
+            mode_label += " [LanceDB insufficient, fell back]"
 
     header = f"Search mode: {mode_label} | Results: {len(fused)}"
     if project:
@@ -813,6 +998,16 @@ async def clear_index():
                     os.remove(fpath)
                 except OSError:
                     pass
+
+    # Clear LanceDB tables
+    if _lancedb_available and _lancedb_db:
+        try:
+            for tbl_name in list(_lancedb_tables.keys()):
+                _lancedb_db.drop_table(tbl_name)
+            _lancedb_tables.clear()
+            logger.info("LanceDB tables cleared")
+        except Exception as e:
+            logger.warning(f"LanceDB clear failed: {e}")
 
     return res
 
