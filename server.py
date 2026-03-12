@@ -112,7 +112,7 @@ def _init_lancedb():
         logger.info(f"LanceDB connected: {lancedb_dir}")
 
         # Load existing tables
-        for tbl_name in _lancedb_db.table_names():
+        for tbl_name in _lancedb_db.list_tables():
             if tbl_name.startswith("chunks_"):
                 _lancedb_tables[tbl_name] = _lancedb_db.open_table(tbl_name)
                 logger.info(f"  LanceDB table: {tbl_name}")
