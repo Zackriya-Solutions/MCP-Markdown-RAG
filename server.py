@@ -479,15 +479,24 @@ async def search_bm25(query: str, k: int, project: str = "") -> list[dict]:
     return results
 
 
-def search_vector(query: str, k: int) -> list[dict]:
-    """Perform vector semantic search."""
+def search_vector(query: str, k: int, project: str = "") -> list[dict]:
+    """Perform vector semantic search.
+
+    project: if non-empty, restrict results to documents tagged with that project.
+    When empty, all documents are searched (backward-compatible with untagged docs).
+    """
     query_vectors = embedding_fn.encode_queries([query])
-    res = milvus_client.search(
-        collection_name=COLLECTION_NAME,
-        data=query_vectors,
-        limit=k,
-        output_fields=list(Entity.model_fields.keys()),
-    )
+    search_kwargs: dict = {
+        "collection_name": COLLECTION_NAME,
+        "data": query_vectors,
+        "limit": k,
+        "output_fields": list(Entity.model_fields.keys()),
+    }
+    if project:
+        # Filter to exact project match; untagged docs (project=="") are excluded.
+        search_kwargs["filter"] = f'project == "{project}"'
+
+    res = milvus_client.search(**search_kwargs)
 
     results = []
     for hits in res:
@@ -499,7 +508,7 @@ def search_vector(query: str, k: int) -> list[dict]:
                 'score': float(hit['distance']),
                 'rank': rank,
                 'source': 'vector',
-                'project': '',
+                'project': hit['entity'].get('project', ''),
             })
 
     return results
@@ -765,6 +774,14 @@ async def index_documents(
     if not os.path.exists(target_path):
         return {"message": "Directory does not exist!"}
 
+    # Reject /tmp/ paths and paths that are clearly test artifacts.
+    # Allow override via ALLOW_TMP_INDEXING=1 for testing.
+    if os.getenv("ALLOW_TMP_INDEXING", "").strip() != "1":
+        resolved_target = str(Path(target_path).resolve())
+        if resolved_target.startswith("/tmp/") or resolved_target == "/tmp":
+            logger.warning(f"index_documents: rejecting /tmp/ path: {resolved_target}")
+            return {"message": f"Rejected: indexing of /tmp/ paths is not allowed. Path: {resolved_target}"}
+
     if force_reindex:
         if milvus_client.has_collection(COLLECTION_NAME):
             milvus_client.drop_collection(COLLECTION_NAME)
@@ -801,6 +818,17 @@ async def index_documents(
     ).get_nodes_from_documents(nodes)
     chunked_nodes = [node for node in chunked_nodes if node.text.strip()]
 
+    # Resolve project name for tagging: find the registered project whose root
+    # is an ancestor of (or equal to) target_path.
+    resolved_target = str(Path(target_path).resolve())
+    registry = load_registry()
+    project_tag = ""
+    for proj_key, proj_info in registry.items():
+        proj_root = str(Path(proj_info.get("root", proj_key)).resolve())
+        if resolved_target == proj_root or resolved_target.startswith(proj_root + os.sep):
+            project_tag = proj_key
+            break
+
     # Vector index: embed and insert
     texts = [node.text for node in chunked_nodes]
     vectors = embedding_fn.encode_documents(texts)
@@ -810,6 +838,7 @@ async def index_documents(
             "text": node.text,
             "filename": node.metadata["file_name"],
             "path": node.metadata["file_path"],
+            "project": project_tag,
         }
         for vector, node in zip(vectors, chunked_nodes)
     ]
@@ -910,11 +939,7 @@ async def search_documents(
         fused = lancedb_results[:k]
         mode_label = f"lancedb-hybrid | Results: {len(fused)}"
     else:
-        # NOTE: vector search is not yet project-scoped (searches all projects in Milvus).
-        # BM25 results ARE scoped by the project parameter. After RRF fusion,
-        # results from other projects may appear via the vector path.
-        # Full vector scoping will require per-project Milvus collections or metadata filtering.
-        vector_results = search_vector(query, k=k_retrieval)
+        vector_results = search_vector(query, k=k_retrieval, project=project)
 
         # BM25 search (if available) — pass project filter
         bm25_results = await search_bm25(query, k=k_retrieval, project=project)

@@ -3,9 +3,24 @@ import json
 import os
 
 from pydantic import BaseModel
-from pymilvus import MilvusClient
+from pymilvus import MilvusClient, DataType
 
-INDEX_DATA_PATH = "./.db"
+
+def _load_config_fallback(key, default):
+    """Load from config.json first, then env var, then default."""
+    config_path = os.path.join(os.path.dirname(__file__), "config.json")
+    if os.path.exists(config_path):
+        with open(config_path, "r") as f:
+            val = json.load(f).get(key)
+            if val:
+                return val
+    val = os.getenv(key)
+    if val:
+        return val
+    return default
+
+
+INDEX_DATA_PATH = _load_config_fallback("MILVUS_DB_PATH", "./.db")
 INDEX_TRACKING_FILE = "index_tracking.json"
 COLLECTION_NAME = "markdown_vectors"
 
@@ -14,6 +29,7 @@ class Entity(BaseModel):
     text: str
     filename: str
     path: str
+    project: str = ""
 
 
 class SearchResult(BaseModel):
@@ -99,4 +115,17 @@ def get_changed_files(
 def ensure_collection(milvus_client: MilvusClient):
     if milvus_client.has_collection(COLLECTION_NAME):
         return
-    milvus_client.create_collection(COLLECTION_NAME, dimension=768, auto_id=True)
+    schema = milvus_client.create_schema(auto_id=True, enable_dynamic_field=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=768)
+    schema.add_field("text", DataType.VARCHAR, max_length=65535)
+    schema.add_field("filename", DataType.VARCHAR, max_length=1024)
+    schema.add_field("path", DataType.VARCHAR, max_length=4096)
+    schema.add_field("project", DataType.VARCHAR, max_length=1024)
+    index_params = milvus_client.prepare_index_params()
+    index_params.add_index("vector", metric_type="COSINE")
+    milvus_client.create_collection(
+        COLLECTION_NAME,
+        schema=schema,
+        index_params=index_params,
+    )
